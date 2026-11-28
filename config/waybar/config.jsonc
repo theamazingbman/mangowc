@@ -140,6 +140,7 @@
             "m": 30
         },
         "interval": 30,
+        "rotate": 270,
         "format": "<span color='#7dc4e4'> </span>{used}",
         "rotate": 0,
         "format-alt": "<span color='#7dc4e4'> </span>{percentage}%",
