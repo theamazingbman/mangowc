@@ -140,14 +140,14 @@
     },
     "custom/cpu-temp": {
     "interval": 2,
-    "exec": "cpu=$(awk '/^cpu / {printf \"%.0f\", ($2+$4)*100/($2+$4+$5)}' /proc/stat); temp_c=$(cat /sys/class/thermal/thermal_zone0/temp); temp_f=$(( (temp_c / 1000) * 9 / 5 + 32 )); printf '{\"text\": \"<span color=\\x27#7dc4e4\\x27>CPU\u2009</span>%s%%\", \"alt\": \"<span color=\\x27#7dc4e4\\x27>CPU\u2009</span>%s°\"}' \"$cpu\" \"$temp_f\"",
+    "exec": "cpu=$(awk '/^cpu / {printf \"%.0f\", ($2+$4)*100/($2+$4+$5)}' /proc/stat); temp_c=$(cat /sys/class/thermal/thermal_zone0/temp); temp_f=$(( (temp_c / 1000) * 9 / 5 + 32 )); printf '{\"text\": \"<span color=\\x27#7dc4e4\\x27>CPU </span>%s%%\", \"alt\": \"<span color=\\x27#7dc4e4\\x27>CPU </span>%s°\"}' \"$cpu\" \"$temp_f\"",
     "return-type": "json",
     "format": "{}",
     "format-alt": "{alt}",
     "tooltip": false
     },
     "cpu": {
-        "format": "<span color='#7dc4e4'>CPU\u2009</span>{usage}%",
+        "format": "<span color='#7dc4e4'>CPU </span>{usage}%",
         "tooltip": false,
         "on-click": "foot -e btop"
     },
@@ -159,9 +159,9 @@
         },
         "interval": 30,
         "rotate": 270,
-        "format": "<span color='#ed8796'>RAM\u2009</span>{used:0.2f}",
+        "format": "<span color='#ed8796'>RAM </span>{used:0.2f}",
         "rotate": 0,
-        "format-alt": "<span color='#ed8796'>RAM\u2009</span>{percentage}%",
+        "format-alt": "<span color='#ed8796'>RAM </span>{percentage}%",
         "max-length": 10,
         "tooltip": true,
         "tooltip-format": "\udb83\udf86 Memory usage: {percentage}%\n\ue266 Used: {used:0.2f}GB / {total:0.2f}GB\n\uf85a Available: {avail:0.2f}GB\n\uf233 Swap used: {swapUsed:0.2f}GB / {swapTotal:0.2f}GB ({swapPercentage}%)"
