@@ -21,6 +21,7 @@
     ],
     "modules-right": [
         "tray",
+        "custom/weather",
         // "mpd",
         // "keyboard-state",
         // "backlight",
@@ -128,6 +129,14 @@
                 "today": "<span color='#7dc4e4'><b>{}</b></span>"
             }
         }
+    },
+    "custom/weather": {
+    "format": "{}",
+    "tooltip": true,
+    "return-type": "json",
+    "exec": "~/.config/waybar/scripts/weather/get_weather.rb",
+    "on-click": "~/.config/waybar/scripts/weather/get_weather.rb --next", // Cycle views
+    "interval": 900 // Every 15 minutes
     },
     "custom/cpu-temp": {
     "interval": 2,
