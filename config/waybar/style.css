@@ -137,6 +137,7 @@ window#waybar.empty #window {
 /* --- System Stats --- */
 #temperature,
 #cpu,
+#custom-cpu-temp,
 #memory {
     padding: 2px 4px;
     margin-top: 2px;
@@ -158,6 +159,11 @@ window#waybar.empty #window {
 /* Middle Section */
 #cpu {
     min-width: 0;
+}
+
+/* Middle Section Continued */
+#custom-cpu-temp {
+    margin-right: 7px;
 }
 
 /* Right Section */
