@@ -384,7 +384,7 @@ PACKAGES_APPEARANCE=(
 PACKAGES_SYSTEM=(
   git curl wget unzip zip rsync nano vim python3 python3-pip
   inotify-tools procps-ng psmisc util-linux cups system-config-printer
-  wl-clip-persist dmenu
+  wl-clip-persist dmenu gnome-disk-utility
 )
 
 # ----------------------------------------------------------
