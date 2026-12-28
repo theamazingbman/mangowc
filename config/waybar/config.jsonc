@@ -134,8 +134,8 @@
     "format": "{}",
     "tooltip": true,
     "return-type": "json",
-    "exec": "~/.config/waybar/scripts/weather/get_weather.rb",
-    "on-click": "~/.config/waybar/scripts/weather/get_weather.rb --next", // Cycle views
+    "exec": "~/.config/mango/waybar/scripts/weather/get_weather.rb",
+    "on-click": "~/.config/mango/waybar/scripts/weather/get_weather.rb --next", // Cycle views
     "interval": 900 // Every 15 minutes
     },
     "custom/cpu-temp": {
