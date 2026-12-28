@@ -22,6 +22,7 @@
     "modules-right": [
         "tray",
         "custom/weather",
+        "custom/sep",
         // "mpd",
         // "keyboard-state",
         // "backlight",
