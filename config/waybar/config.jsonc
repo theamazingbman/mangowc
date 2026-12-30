@@ -267,7 +267,7 @@
     },
     "custom/appmenu": {
         "format": "  ",
-        "on-click": "fuzzel --config ~/.config/sway/fuzzel/fuzzel.ini",
+        "on-click": "fuzzel --config ~/.config/mango/fuzzel/fuzzel.ini",
         "tooltip": true,
         "tooltip-format": "Open App Menu"
     },
@@ -292,16 +292,16 @@
         "tooltip-format": "Open Notes"
     },
    "custom/vpn": {
-    "exec": "$HOME/.config/sway/scripts/vpn-status.sh",
+    "exec": "$HOME/.config/mango/waybar/scripts/vpn-status.sh",
     "return-type": "json",
     "interval": 5,
     "format": "{}",
-    "on-click": "$HOME/.config/sway/scripts/vpn-toggle.sh"
+    "on-click": "$HOME/.config/mango/waybar/scripts/vpn-toggle.sh"
     },
     "custom/power": {
         "format" : "⏻ ",
         "tooltip": false,
-        "on-click": "~/.config/sway/scripts/control-center.sh"
+        "on-click": "~/.config/mango/scripts/control-center.sh"
     },
     "custom/notification": {
             "tooltip": false,
