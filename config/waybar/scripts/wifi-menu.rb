@@ -26,12 +26,40 @@ module WifiBackend
     run('nmcli', 'device', 'wifi', 'rescan')
   end
 
-  def saved_profiles
+  # Maps actual Wi-Fi SSIDs -> NetworkManager profile names (handles custom profile names like "Home 1")
+  def wifi_profiles_map
     out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
-    out.lines.each_with_object([]) do |line, acc|
-      name, type = line.strip.split(':')
-      acc << name if type == '802-11-wireless'
+    map = {}
+
+    out.lines.each do |line|
+      name, type = line.strip.split(/(?<!\\):/)
+      next unless type == '802-11-wireless'
+
+      clean_name = name.gsub('\:', ':')
+      ssid_out, = run('nmcli', '-t', '-f', '802-11-wireless.ssid', 'connection', 'show', clean_name)
+      ssid = ssid_out.strip.split(':', 2).last.to_s
+      map[ssid] = clean_name unless ssid.empty?
     end
+
+    map
+  end
+
+  # Returns the actual SSID(s) currently connected on Wi-Fi devices
+  def active_ssids
+    out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show', '--active')
+    ssids = []
+
+    out.lines.each do |line|
+      name, type = line.strip.split(/(?<!\\):/)
+      next unless type == '802-11-wireless'
+
+      clean_name = name.gsub('\:', ':')
+      ssid_out, = run('nmcli', '-t', '-f', '802-11-wireless.ssid', 'connection', 'show', clean_name)
+      ssid = ssid_out.strip.split(':', 2).last.to_s
+      ssids << (ssid.empty? ? clean_name : ssid)
+    end
+
+    ssids
   end
 
   def active_ip
@@ -45,7 +73,8 @@ module WifiBackend
   end
 
   def scan_networks
-    saved = saved_profiles
+    profiles = wifi_profiles_map
+    active_list = active_ssids
     out, = run('nmcli', '-t', '-f', 'ACTIVE,SSID,SIGNAL,FREQ,SECURITY', 'device', 'wifi', 'list')
     nets = {}
 
@@ -53,47 +82,59 @@ module WifiBackend
       parts = line.strip.split(/(?<!\\):/)
       next if parts.size < 5
 
-      active = parts[0] == 'yes'
       ssid = parts[1].gsub('\:', ':')
       next if ssid.empty?
 
+      active = (parts[0] == 'yes') || active_list.include?(ssid)
       sig = parts[2].to_i
       freq = parts[3]
       sec = parts[4]
+      profile_name = profiles[ssid]
 
-      if !nets[ssid] || sig > nets[ssid][:signal]
+      existing = nets[ssid]
+      if !existing
         nets[ssid] = {
           ssid: ssid,
+          profile: profile_name,
           active: active,
           signal: sig,
           band: freq.include?('5') ? '5 GHz' : '2.4 GHz',
           security: sec.empty? || sec == '--' ? 'Open' : sec,
-          saved: saved.include?(ssid)
+          saved: !profile_name.nil? || active
         }
+      else
+        # Preserve active/saved flags across dual-band or mesh APs with identical SSIDs
+        existing[:active] ||= active
+        existing[:saved] ||= (!profile_name.nil? || active)
+        existing[:profile] ||= profile_name
+        if sig > existing[:signal]
+          existing[:signal] = sig
+          existing[:band] = freq.include?('5') ? '5 GHz' : '2.4 GHz'
+        end
       end
     end
 
     nets.values.sort_by { |n| [n[:active] ? 0 : 1, n[:saved] ? 0 : 1, -n[:signal]] }
   end
 
-  def connect(ssid, password: nil, saved: false)
-    if saved && password.nil?
-      run('nmcli', 'connection', 'up', ssid)
+  def connect(net, password: nil)
+    if net[:saved] && password.nil?
+      run('nmcli', 'connection', 'up', net[:profile] || net[:ssid])
     elsif password && !password.empty?
-      out, err, ok = run('nmcli', 'device', 'wifi', 'connect', ssid, 'password', password)
-      run('nmcli', 'connection', 'delete', ssid) unless ok
+      out, err, ok = run('nmcli', 'device', 'wifi', 'connect', net[:ssid], 'password', password)
+      run('nmcli', 'connection', 'delete', net[:ssid]) unless ok
       [out, err, ok]
     else
-      run('nmcli', 'device', 'wifi', 'connect', ssid)
+      run('nmcli', 'device', 'wifi', 'connect', net[:ssid])
     end
   end
 
-  def disconnect(ssid)
-    run('nmcli', 'connection', 'down', ssid)
+  def disconnect(net)
+    run('nmcli', 'connection', 'down', net[:profile] || net[:ssid])
   end
 
-  def forget(ssid)
-    run('nmcli', 'connection', 'delete', ssid)
+  def forget(net)
+    run('nmcli', 'connection', 'delete', net[:profile] || net[:ssid])
   end
 end
 
@@ -237,7 +278,7 @@ class WifiPopupApp < Gtk::Application
       disc_btn = Gtk::Button.new(label: 'Disconnect')
       disc_btn.add_css_class('destructive-action')
       disc_btn.signal_connect('clicked') do
-        WifiBackend.disconnect(net[:ssid])
+        WifiBackend.disconnect(net)
         refresh_list
       end
       top_row.append(disc_btn)
@@ -254,7 +295,7 @@ class WifiPopupApp < Gtk::Application
       forget_btn = Gtk::Button.new(icon_name: 'user-trash-symbolic')
       forget_btn.tooltip_text = 'Forget Network'
       forget_btn.signal_connect('clicked') do
-        WifiBackend.forget(net[:ssid])
+        WifiBackend.forget(net)
         refresh_list
       end
       top_row.append(forget_btn)
@@ -265,7 +306,7 @@ class WifiPopupApp < Gtk::Application
 
   def handle_connect_click(net, container)
     if net[:saved] || net[:security] == 'Open'
-      connect_async(net[:ssid], saved: net[:saved])
+      connect_async(net)
       return
     end
 
@@ -285,7 +326,7 @@ class WifiPopupApp < Gtk::Application
 
     do_join = proc do
       pw = entry.text
-      connect_async(net[:ssid], password: pw) unless pw.empty?
+      connect_async(net, password: pw) unless pw.empty?
     end
 
     entry.signal_connect('activate', &do_join)
@@ -297,10 +338,10 @@ class WifiPopupApp < Gtk::Application
     entry.grab_focus
   end
 
-  def connect_async(ssid, password: nil, saved: false)
-    @status_label.text = "Connecting to #{ssid}..."
+  def connect_async(net, password: nil)
+    @status_label.text = "Connecting to #{net[:ssid]}..."
     Thread.new do
-      _out, err, ok = WifiBackend.connect(ssid, password: password, saved: saved)
+      _out, err, ok = WifiBackend.connect(net, password: password)
       GLib::Idle.add do
         if ok
           refresh_list
