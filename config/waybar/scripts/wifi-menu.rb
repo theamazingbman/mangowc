@@ -50,7 +50,6 @@ module WifiBackend
       active_map[parts[0].gsub('\:', ':')] = parts[2].to_s
     end
 
-    seen = {}
     results = []
 
     all_out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
@@ -59,7 +58,6 @@ module WifiBackend
       next unless %w[vpn wireguard].include?(parts[1])
 
       name = parts[0].gsub('\:', ':')
-      seen[name] = true
       dev = active_map[name]
       results << {
         name: name,
@@ -102,40 +100,50 @@ module WifiBackend
     line ? line.strip.split(':', 2).last.split('/').first : 'N/A'
   end
 
-  # Maps actual Wi-Fi SSIDs -> NetworkManager profile names
+  # Fast single-command lookup of saved Wi-Fi profiles (avoids N+1 subprocess spawns)
   def wifi_profiles_map
     out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
     map = {}
+    profile_names = []
 
     out.lines.each do |line|
       name, type = line.strip.split(/(?<!\\):/)
       next unless type == '802-11-wireless'
 
       clean_name = name.gsub('\:', ':')
-      ssid_out, = run('nmcli', '-t', '-f', '802-11-wireless.ssid', 'connection', 'show', clean_name)
-      ssid = ssid_out.strip.split(':', 2).last.to_s
-      map[ssid] = clean_name unless ssid.empty?
+      map[clean_name] = clean_name
+      profile_names << clean_name
+    end
+
+    # Batch-fetch 802-11-wireless.ssid for all profiles in ONE nmcli invocation
+    unless profile_names.empty?
+      batch_out, = run('nmcli', '-t', '-f', 'connection.id,802-11-wireless.ssid', 'connection', 'show', *profile_names)
+      current_id = nil
+      batch_out.lines.each do |line|
+        key, val = line.strip.split(':', 2)
+        if key == 'connection.id'
+          current_id = val.to_s
+        elsif key == '802-11-wireless.ssid' && current_id && !val.to_s.empty?
+          map[val.to_s] = current_id
+        end
+      end
     end
 
     map
   end
 
-  # Returns the actual SSID(s) currently connected on Wi-Fi devices
+  # Fast single-command lookup of active Wi-Fi SSIDs
   def active_ssids
     out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show', '--active')
-    ssids = []
-
-    out.lines.each do |line|
+    active_profiles = out.lines.each_with_object([]) do |line, acc|
       name, type = line.strip.split(/(?<!\\):/)
-      next unless type == '802-11-wireless'
-
-      clean_name = name.gsub('\:', ':')
-      ssid_out, = run('nmcli', '-t', '-f', '802-11-wireless.ssid', 'connection', 'show', clean_name)
-      ssid = ssid_out.strip.split(':', 2).last.to_s
-      ssids << (ssid.empty? ? clean_name : ssid)
+      acc << name.gsub('\:', ':') if type == '802-11-wireless'
     end
+    return [] if active_profiles.empty?
 
-    ssids
+    batch_out, = run('nmcli', '-t', '-f', '802-11-wireless.ssid', 'connection', 'show', *active_profiles)
+    ssids = batch_out.lines.map { |l| l.strip.split(':', 2).last.to_s }.reject(&:empty?)
+    ssids.empty? ? active_profiles : ssids
   end
 
   def active_wifi_ip
@@ -144,10 +152,12 @@ module WifiBackend
     device_ip(wifi_dev)
   end
 
-  def scan_networks
+  # Uses --rescan no by default so cached scan results return in ~30ms instead of blocking 10+ seconds
+  def scan_networks(force_rescan: false)
     profiles = wifi_profiles_map
     active_list = active_ssids
-    out, = run('nmcli', '-t', '-f', 'ACTIVE,SSID,SIGNAL,FREQ,SECURITY', 'device', 'wifi', 'list')
+    rescan_flag = force_rescan ? 'yes' : 'no'
+    out, = run('nmcli', '-t', '-f', 'ACTIVE,SSID,SIGNAL,FREQ,SECURITY', 'device', 'wifi', 'list', '--rescan', rescan_flag)
     nets = {}
 
     out.lines.each do |line|
@@ -223,6 +233,7 @@ class WifiPopupApp < Gtk::Application
     super('org.mangowc.wifipopup', :flags_none)
     @monitor_pid = nil
     @refresh_pending = false
+    @loading = false
     signal_connect('activate') { build_ui }
     signal_connect('shutdown') { stop_nm_monitor }
   end
@@ -252,7 +263,6 @@ class WifiPopupApp < Gtk::Application
     @window.titlebar = header
 
     @toggle = Gtk::Switch.new
-    @toggle.active = WifiBackend.wifi_enabled?
     @toggle.valign = :center
     @toggle.tooltip_text = 'Toggle Wi-Fi Radio'
     @toggle.signal_connect('state-set') do |_sw, state|
@@ -265,21 +275,15 @@ class WifiPopupApp < Gtk::Application
     rescan_btn = Gtk::Button.new(icon_name: 'view-refresh-symbolic')
     rescan_btn.tooltip_text = 'Rescan Networks'
     rescan_btn.signal_connect('clicked') do
-      @status_label.text = 'Scanning...'
-      Thread.new do
-        WifiBackend.rescan
-        GLib::Idle.add do
-          refresh_list
-          false
-        end
-      end
+      @status_label.text = 'Scanning for networks...'
+      refresh_async(force_rescan: true)
     end
     header.pack_end(rescan_btn)
 
     hidden_btn = Gtk::Button.new(icon_name: 'list-add-symbolic')
     hidden_btn.tooltip_text = 'Join Hidden Network'
     hidden_btn.signal_connect('clicked') do
-      next unless WifiBackend.wifi_enabled?
+      next unless @toggle.active?
 
       @hidden_box.visible = !@hidden_box.visible?
       @hidden_ssid_entry.grab_focus if @hidden_box.visible?
@@ -296,9 +300,10 @@ class WifiPopupApp < Gtk::Application
 
     # Ethernet & VPN Status Container
     @system_net_box = Gtk::Box.new(:vertical, 6)
+    @system_net_box.visible = false
     main_box.append(@system_net_box)
 
-    @status_label = Gtk::Label.new('')
+    @status_label = Gtk::Label.new('Loading networks...')
     @status_label.add_css_class('status-banner')
     @status_label.halign = :start
     main_box.append(@status_label)
@@ -317,12 +322,35 @@ class WifiPopupApp < Gtk::Application
     @list_box.add_css_class('network-list')
     scrolled.child = @list_box
 
-    refresh_list
-    start_nm_monitor
+    # Present window IMMEDIATELY before running any nmcli queries
     @window.present
+
+    # Load cached network state asynchronously right after window opens
+    refresh_async(force_rescan: false)
+    start_nm_monitor
   end
 
-  # Watches NetworkManager events in real time so external Waybar VPN toggles update this UI immediately
+  def refresh_async(force_rescan: false)
+    return if @loading
+
+    @loading = true
+    Thread.new do
+      enabled = WifiBackend.wifi_enabled?
+      eths = WifiBackend.ethernet_connections
+      vpns = WifiBackend.vpn_connections
+      networks = enabled ? WifiBackend.scan_networks(force_rescan: force_rescan) : []
+      wifi_ip = enabled && networks.any? { |n| n[:active] } ? WifiBackend.active_wifi_ip : 'N/A'
+
+      GLib::Idle.add do
+        @loading = false
+        @toggle.active = enabled
+        render_system_indicators(eths, vpns)
+        render_network_list(enabled, networks, wifi_ip)
+        false
+      end
+    end
+  end
+
   def start_nm_monitor
     Thread.new do
       Open3.popen2('nmcli', 'monitor') do |_stdin, stdout, wait_thr|
@@ -334,7 +362,7 @@ class WifiPopupApp < Gtk::Application
         end
       end
     rescue StandardError
-      # Ignore if nmcli monitor exits when app closes
+      nil
     end
   end
 
@@ -350,23 +378,18 @@ class WifiPopupApp < Gtk::Application
     @refresh_pending = true
     GLib::Timeout.add(350) do
       @refresh_pending = false
-      @toggle.active = WifiBackend.wifi_enabled?
-      refresh_list
+      refresh_async(force_rescan: false)
       false
     end
   end
 
-  def refresh_system_indicators
+  def render_system_indicators(eths, vpns)
     while (child = @system_net_box.first_child)
       @system_net_box.remove(child)
     end
 
-    eths = WifiBackend.ethernet_connections
-    vpns = WifiBackend.vpn_connections
-
     @system_net_box.visible = !(eths.empty? && vpns.empty?)
 
-    # Render active Ethernet cards
     eths.each do |eth|
       row = Gtk::Box.new(:horizontal, 8)
       row.add_css_class('sys-card')
@@ -389,7 +412,6 @@ class WifiPopupApp < Gtk::Application
       @system_net_box.append(row)
     end
 
-    # Render VPN / WireGuard cards with quick toggle switches
     vpns.each do |vpn|
       row = Gtk::Box.new(:horizontal, 8)
       row.add_css_class('sys-card')
@@ -421,10 +443,10 @@ class WifiPopupApp < Gtk::Application
             _out, err, ok = WifiBackend.toggle_vpn(vpn[:name], target_state)
             GLib::Idle.add do
               if ok
-                refresh_list
+                refresh_async(force_rescan: false)
               else
                 @status_label.text = "VPN Error: #{err.lines.first&.strip || 'Failed'}"
-                refresh_system_indicators
+                refresh_async(force_rescan: false)
               end
               false
             end
@@ -483,23 +505,19 @@ class WifiPopupApp < Gtk::Application
     @hidden_box
   end
 
-  def refresh_list
-    refresh_system_indicators
-
+  def render_network_list(enabled, networks, wifi_ip)
     while (child = @list_box.first_child)
       @list_box.remove(child)
     end
 
-    unless WifiBackend.wifi_enabled?
+    unless enabled
       @status_label.text = 'Wi-Fi radio is turned off.'
       return
     end
 
-    networks = WifiBackend.scan_networks
     active = networks.find { |n| n[:active] }
-
     @status_label.text = if active
-                           "Wi-Fi: #{active[:ssid]}  •  IP: #{WifiBackend.active_wifi_ip}"
+                           "Wi-Fi: #{active[:ssid]}  •  IP: #{wifi_ip}"
                          else
                            'Wi-Fi: Disconnected'
                          end
@@ -517,7 +535,6 @@ class WifiPopupApp < Gtk::Application
     top_row = Gtk::Box.new(:horizontal, 8)
     outer.append(top_row)
 
-    # Left: SSID & Metadata
     info_box = Gtk::Box.new(:vertical, 2)
     info_box.hexpand = true
 
@@ -534,13 +551,17 @@ class WifiPopupApp < Gtk::Application
     info_box.append(subtitle)
     top_row.append(info_box)
 
-    # Right: Action Buttons
     if net[:active]
       disc_btn = Gtk::Button.new(label: 'Disconnect')
       disc_btn.add_css_class('destructive-action')
       disc_btn.signal_connect('clicked') do
-        WifiBackend.disconnect(net)
-        refresh_list
+        Thread.new do
+          WifiBackend.disconnect(net)
+          GLib::Idle.add do
+            refresh_async(force_rescan: false)
+            false
+          end
+        end
       end
       top_row.append(disc_btn)
     else
@@ -556,8 +577,13 @@ class WifiPopupApp < Gtk::Application
       forget_btn = Gtk::Button.new(icon_name: 'user-trash-symbolic')
       forget_btn.tooltip_text = 'Forget Network'
       forget_btn.signal_connect('clicked') do
-        WifiBackend.forget(net)
-        refresh_list
+        Thread.new do
+          WifiBackend.forget(net)
+          GLib::Idle.add do
+            refresh_async(force_rescan: false)
+            false
+          end
+        end
       end
       top_row.append(forget_btn)
     end
@@ -604,7 +630,7 @@ class WifiPopupApp < Gtk::Application
       _out, err, ok = WifiBackend.connect(net, password: password)
       GLib::Idle.add do
         if ok
-          refresh_list
+          refresh_async(force_rescan: false)
         else
           @status_label.text = "Failed: #{err.lines.first&.strip || 'Authentication error'}"
         end
@@ -619,7 +645,7 @@ class WifiPopupApp < Gtk::Application
       _out, err, ok = WifiBackend.connect_hidden(ssid, password: password)
       GLib::Idle.add do
         if ok
-          refresh_list
+          refresh_async(force_rescan: false)
         else
           @status_label.text = "Failed: #{err.lines.first&.strip || 'Could not join hidden network'}"
         end
