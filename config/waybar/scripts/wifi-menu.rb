@@ -26,6 +26,82 @@ module WifiBackend
     run('nmcli', 'device', 'wifi', 'rescan')
   end
 
+  # Returns active Ethernet connections with device name and IP
+  def ethernet_connections
+    out, = run('nmcli', '-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active')
+    out.lines.each_with_object([]) do |line, acc|
+      parts = line.strip.split(/(?<!\\):/)
+      next unless parts[1] == '802-3-ethernet'
+
+      name = parts[0].gsub('\:', ':')
+      dev = parts[2].to_s
+      acc << { name: name, device: dev, ip: device_ip(dev) }
+    end
+  end
+
+  # Detects saved NM VPN/WireGuard profiles + active external tun/wg interfaces
+  def vpn_connections
+    active_out, = run('nmcli', '-t', '-f', 'NAME,TYPE,DEVICE', 'connection', 'show', '--active')
+    active_map = {}
+    active_out.lines.each do |line|
+      parts = line.strip.split(/(?<!\\):/)
+      next unless %w[vpn wireguard tun].include?(parts[1])
+
+      active_map[parts[0].gsub('\:', ':')] = parts[2].to_s
+    end
+
+    seen = {}
+    results = []
+
+    all_out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
+    all_out.lines.each do |line|
+      parts = line.strip.split(/(?<!\\):/)
+      next unless %w[vpn wireguard].include?(parts[1])
+
+      name = parts[0].gsub('\:', ':')
+      seen[name] = true
+      dev = active_map[name]
+      results << {
+        name: name,
+        type: parts[1] == 'wireguard' ? 'WireGuard' : 'VPN',
+        active: !dev.nil?,
+        controllable: true,
+        ip: dev && !dev.empty? ? device_ip(dev) : nil
+      }
+    end
+
+    # Also catch active CLI/external VPN tunnels (e.g., tailscale0, wg0, tun0, proton0)
+    dev_out, = run('nmcli', '-t', '-f', 'DEVICE,TYPE,STATE', 'device')
+    dev_out.lines.each do |line|
+      dev, type, state = line.strip.split(':')
+      next unless state == 'connected'
+      next unless %w[wireguard tun].include?(type) || dev.match?(/\A(tun|tap|wg|tailscale|proton|mullvad)\d*\z/)
+      next if active_map.values.include?(dev)
+
+      results << {
+        name: dev,
+        type: 'VPN Tunnel',
+        active: true,
+        controllable: false,
+        ip: device_ip(dev)
+      }
+    end
+
+    results
+  end
+
+  def toggle_vpn(name, state)
+    run('nmcli', 'connection', state ? 'up' : 'down', name)
+  end
+
+  def device_ip(dev)
+    return 'N/A' if dev.nil? || dev.empty? || dev == '--'
+
+    ip_out, = run('nmcli', '-t', '-f', 'IP4.ADDRESS', 'device', 'show', dev)
+    line = ip_out.lines.first
+    line ? line.strip.split(':', 2).last.split('/').first : 'N/A'
+  end
+
   # Maps actual Wi-Fi SSIDs -> NetworkManager profile names
   def wifi_profiles_map
     out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
@@ -62,14 +138,10 @@ module WifiBackend
     ssids
   end
 
-  def active_ip
+  def active_wifi_ip
     dev_out, = run('nmcli', '-t', '-f', 'DEVICE,TYPE', 'device')
     wifi_dev = dev_out.lines.map { |l| l.strip.split(':') }.find { |d| d[1] == 'wifi' }&.first
-    return 'N/A' unless wifi_dev
-
-    ip_out, = run('nmcli', '-t', '-f', 'IP4.ADDRESS', 'device', 'show', wifi_dev)
-    line = ip_out.lines.first
-    line ? line.strip.split(':', 2).last.split('/').first : 'N/A'
+    device_ip(wifi_dev)
   end
 
   def scan_networks
@@ -149,17 +221,18 @@ end
 class WifiPopupApp < Gtk::Application
   def initialize
     super('org.mangowc.wifipopup', :flags_none)
-    @connecting = false
-    @has_been_active = false
+    @monitor_pid = nil
+    @refresh_pending = false
     signal_connect('activate') { build_ui }
+    signal_connect('shutdown') { stop_nm_monitor }
   end
 
   def build_ui
     apply_css
 
     @window = Gtk::ApplicationWindow.new(self)
-    @window.title = 'Wi-Fi Manager'
-    @window.set_default_size(400, 520)
+    @window.title = 'Network Manager'
+    @window.set_default_size(410, 560)
     @window.resizable = false
 
     # Close window cleanly on Escape key
@@ -174,19 +247,6 @@ class WifiPopupApp < Gtk::Application
     end
     @window.add_controller(key_ctrl)
 
-    # Auto-close when window loses focus (after initial activation)
-    @window.signal_connect('notify::is-active') do
-      if @window.active?
-        @has_been_active = true
-      elsif @has_been_active && !@connecting
-        # Short delay prevents closing on transient Wayland focus glitches
-        GLib::Timeout.add(150) do
-          @window.close if !@window.active? && !@connecting
-          false
-        end
-      end
-    end
-
     # HeaderBar with Wi-Fi Toggle Switch, Hidden Network Button, & Rescan Button
     header = Gtk::HeaderBar.new
     @window.titlebar = header
@@ -194,13 +254,10 @@ class WifiPopupApp < Gtk::Application
     @toggle = Gtk::Switch.new
     @toggle.active = WifiBackend.wifi_enabled?
     @toggle.valign = :center
+    @toggle.tooltip_text = 'Toggle Wi-Fi Radio'
     @toggle.signal_connect('state-set') do |_sw, state|
       WifiBackend.set_wifi(state)
       @hidden_box.visible = false unless state
-      GLib::Timeout.add(600) do
-        refresh_list
-        false
-      end
       false
     end
     header.pack_start(@toggle)
@@ -230,12 +287,16 @@ class WifiPopupApp < Gtk::Application
     header.pack_end(hidden_btn)
 
     # Main Layout Container
-    main_box = Gtk::Box.new(:vertical, 10)
-    main_box.margin_top = 12
+    main_box = Gtk::Box.new(:vertical, 8)
+    main_box.margin_top = 10
     main_box.margin_bottom = 12
     main_box.margin_start = 12
     main_box.margin_end = 12
     @window.child = main_box
+
+    # Ethernet & VPN Status Container
+    @system_net_box = Gtk::Box.new(:vertical, 6)
+    main_box.append(@system_net_box)
 
     @status_label = Gtk::Label.new('')
     @status_label.add_css_class('status-banner')
@@ -245,7 +306,7 @@ class WifiPopupApp < Gtk::Application
     # Collapsible Hidden Network Form
     main_box.append(build_hidden_network_panel)
 
-    # Scrollable Network List
+    # Scrollable Wi-Fi Network List
     scrolled = Gtk::ScrolledWindow.new
     scrolled.vexpand = true
     scrolled.set_policy(:never, :automatic)
@@ -257,7 +318,124 @@ class WifiPopupApp < Gtk::Application
     scrolled.child = @list_box
 
     refresh_list
+    start_nm_monitor
     @window.present
+  end
+
+  # Watches NetworkManager events in real time so external Waybar VPN toggles update this UI immediately
+  def start_nm_monitor
+    Thread.new do
+      Open3.popen2('nmcli', 'monitor') do |_stdin, stdout, wait_thr|
+        @monitor_pid = wait_thr.pid
+        stdout.each_line do |line|
+          next unless line.match?(/connected|disconnected|using connection|wifi/i)
+
+          schedule_debounced_refresh
+        end
+      end
+    rescue StandardError
+      # Ignore if nmcli monitor exits when app closes
+    end
+  end
+
+  def stop_nm_monitor
+    Process.kill('TERM', @monitor_pid) if @monitor_pid
+  rescue StandardError
+    nil
+  end
+
+  def schedule_debounced_refresh
+    return if @refresh_pending
+
+    @refresh_pending = true
+    GLib::Timeout.add(350) do
+      @refresh_pending = false
+      @toggle.active = WifiBackend.wifi_enabled?
+      refresh_list
+      false
+    end
+  end
+
+  def refresh_system_indicators
+    while (child = @system_net_box.first_child)
+      @system_net_box.remove(child)
+    end
+
+    eths = WifiBackend.ethernet_connections
+    vpns = WifiBackend.vpn_connections
+
+    @system_net_box.visible = !(eths.empty? && vpns.empty?)
+
+    # Render active Ethernet cards
+    eths.each do |eth|
+      row = Gtk::Box.new(:horizontal, 8)
+      row.add_css_class('sys-card')
+      row.add_css_class('eth-card')
+
+      info = Gtk::Box.new(:vertical, 2)
+      info.hexpand = true
+
+      title = Gtk::Label.new("    Ethernet Connected (#{eth[:device]})")
+      title.halign = :start
+      title.add_css_class('sys-title')
+      info.append(title)
+
+      meta = Gtk::Label.new("#{eth[:name]}  •  IP: #{eth[:ip]}")
+      meta.halign = :start
+      meta.add_css_class('ssid-meta')
+      info.append(meta)
+
+      row.append(info)
+      @system_net_box.append(row)
+    end
+
+    # Render VPN / WireGuard cards with quick toggle switches
+    vpns.each do |vpn|
+      row = Gtk::Box.new(:horizontal, 8)
+      row.add_css_class('sys-card')
+      row.add_css_class('vpn-active') if vpn[:active]
+
+      info = Gtk::Box.new(:vertical, 2)
+      info.hexpand = true
+
+      icon = vpn[:active] ? '  ' : '  '
+      title = Gtk::Label.new("#{icon}  #{vpn[:name]}")
+      title.halign = :start
+      title.add_css_class('sys-title')
+      info.append(title)
+
+      sub_text = vpn[:active] ? "#{vpn[:type]} Active • IP: #{vpn[:ip]}" : "#{vpn[:type]} • Disconnected"
+      meta = Gtk::Label.new(sub_text)
+      meta.halign = :start
+      meta.add_css_class('ssid-meta')
+      info.append(meta)
+      row.append(info)
+
+      if vpn[:controllable]
+        sw = Gtk::Switch.new
+        sw.active = vpn[:active]
+        sw.valign = :center
+        sw.signal_connect('state-set') do |_widget, target_state|
+          @status_label.text = "#{target_state ? 'Connecting' : 'Disconnecting'} #{vpn[:name]}..."
+          Thread.new do
+            _out, err, ok = WifiBackend.toggle_vpn(vpn[:name], target_state)
+            GLib::Idle.add do
+              if ok
+                refresh_list
+              else
+                @status_label.text = "VPN Error: #{err.lines.first&.strip || 'Failed'}"
+                refresh_system_indicators
+              end
+              false
+            end
+          end
+          false
+        end
+        row.append(sw)
+      end
+
+      @system_net_box.append(row)
+    end
   end
 
   def build_hidden_network_panel
@@ -306,6 +484,8 @@ class WifiPopupApp < Gtk::Application
   end
 
   def refresh_list
+    refresh_system_indicators
+
     while (child = @list_box.first_child)
       @list_box.remove(child)
     end
@@ -319,9 +499,9 @@ class WifiPopupApp < Gtk::Application
     active = networks.find { |n| n[:active] }
 
     @status_label.text = if active
-                           "Connected to #{active[:ssid]}  •  IP: #{WifiBackend.active_ip}"
+                           "Wi-Fi: #{active[:ssid]}  •  IP: #{WifiBackend.active_wifi_ip}"
                          else
-                           'Disconnected'
+                           'Wi-Fi: Disconnected'
                          end
 
     networks.each do |net|
@@ -391,7 +571,6 @@ class WifiPopupApp < Gtk::Application
       return
     end
 
-    # Reveal inline password entry for new secured networks
     return if container.last_child.is_a?(Gtk::Box) && container.last_child.css_classes.include?('pw-box')
 
     pw_box = Gtk::Box.new(:horizontal, 6)
@@ -420,12 +599,10 @@ class WifiPopupApp < Gtk::Application
   end
 
   def connect_async(net, password: nil)
-    @connecting = true
     @status_label.text = "Connecting to #{net[:ssid]}..."
     Thread.new do
       _out, err, ok = WifiBackend.connect(net, password: password)
       GLib::Idle.add do
-        @connecting = false
         if ok
           refresh_list
         else
@@ -437,12 +614,10 @@ class WifiPopupApp < Gtk::Application
   end
 
   def connect_hidden_async(ssid, password: nil)
-    @connecting = true
     @status_label.text = "Connecting to hidden network #{ssid}..."
     Thread.new do
       _out, err, ok = WifiBackend.connect_hidden(ssid, password: password)
       GLib::Idle.add do
-        @connecting = false
         if ok
           refresh_list
         else
@@ -469,11 +644,27 @@ class WifiPopupApp < Gtk::Application
         background-color: #161b22;
         color: #e6edf3;
       }
+      .sys-card {
+        background-color: #1c232d;
+        border-radius: 8px;
+        padding: 8px 12px;
+      }
+      .eth-card {
+        border-left: 3px solid #7fcf78;
+      }
+      .vpn-active {
+        border-left: 3px solid #bc85ff;
+        background-color: #231f30;
+      }
+      .sys-title {
+        font-size: 13px;
+        font-weight: bold;
+      }
       .status-banner {
         font-size: 13px;
         font-weight: bold;
         color: #5d8bbb;
-        padding: 4px 6px;
+        padding: 4px 6px 2px 6px;
       }
       .hidden-panel {
         background-color: #1f2630;
