@@ -385,6 +385,8 @@ PACKAGES_SYSTEM=(
   git curl wget unzip zip rsync nano vim python3 python3-pip
   inotify-tools procps-ng psmisc util-linux cups system-config-printer
   wl-clip-persist dmenu gnome-disk-utility wlr-randr mate-calc ruby
+  ruby-devel gcc make gtk4-devel gobject-introspection-devel
+  gem install gtk4
 )
 
 # ----------------------------------------------------------
