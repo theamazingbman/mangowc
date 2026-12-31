@@ -21,6 +21,7 @@
     ],
     "modules-right": [
         "tray",
+        "custom/vpn",
         "custom/weather",
         "custom/sep",
         // "mpd",
@@ -35,7 +36,6 @@
         "custom/notification",
         "pulseaudio",
         "bluetooth",
-        "custom/vpn",
         "network",
         "battery",
         //  "battery#bat2",
