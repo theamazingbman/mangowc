@@ -26,7 +26,7 @@ module WifiBackend
     run('nmcli', 'device', 'wifi', 'rescan')
   end
 
-  # Maps actual Wi-Fi SSIDs -> NetworkManager profile names (handles custom profile names like "Home 1")
+  # Maps actual Wi-Fi SSIDs -> NetworkManager profile names
   def wifi_profiles_map
     out, = run('nmcli', '-t', '-f', 'NAME,TYPE', 'connection', 'show')
     map = {}
@@ -103,7 +103,6 @@ module WifiBackend
           saved: !profile_name.nil? || active
         }
       else
-        # Preserve active/saved flags across dual-band or mesh APs with identical SSIDs
         existing[:active] ||= active
         existing[:saved] ||= (!profile_name.nil? || active)
         existing[:profile] ||= profile_name
@@ -129,6 +128,14 @@ module WifiBackend
     end
   end
 
+  def connect_hidden(ssid, password: nil)
+    args = ['device', 'wifi', 'connect', ssid, 'hidden', 'yes']
+    args.push('password', password) if password && !password.empty?
+    out, err, ok = run('nmcli', *args)
+    run('nmcli', 'connection', 'delete', ssid) unless ok
+    [out, err, ok]
+  end
+
   def disconnect(net)
     run('nmcli', 'connection', 'down', net[:profile] || net[:ssid])
   end
@@ -142,6 +149,8 @@ end
 class WifiPopupApp < Gtk::Application
   def initialize
     super('org.mangowc.wifipopup', :flags_none)
+    @connecting = false
+    @has_been_active = false
     signal_connect('activate') { build_ui }
   end
 
@@ -165,7 +174,20 @@ class WifiPopupApp < Gtk::Application
     end
     @window.add_controller(key_ctrl)
 
-    # HeaderBar with Wi-Fi Toggle Switch & Rescan Button
+    # Auto-close when window loses focus (after initial activation)
+    @window.signal_connect('notify::is-active') do
+      if @window.active?
+        @has_been_active = true
+      elsif @has_been_active && !@connecting
+        # Short delay prevents closing on transient Wayland focus glitches
+        GLib::Timeout.add(150) do
+          @window.close if !@window.active? && !@connecting
+          false
+        end
+      end
+    end
+
+    # HeaderBar with Wi-Fi Toggle Switch, Hidden Network Button, & Rescan Button
     header = Gtk::HeaderBar.new
     @window.titlebar = header
 
@@ -174,6 +196,7 @@ class WifiPopupApp < Gtk::Application
     @toggle.valign = :center
     @toggle.signal_connect('state-set') do |_sw, state|
       WifiBackend.set_wifi(state)
+      @hidden_box.visible = false unless state
       GLib::Timeout.add(600) do
         refresh_list
         false
@@ -196,6 +219,16 @@ class WifiPopupApp < Gtk::Application
     end
     header.pack_end(rescan_btn)
 
+    hidden_btn = Gtk::Button.new(icon_name: 'list-add-symbolic')
+    hidden_btn.tooltip_text = 'Join Hidden Network'
+    hidden_btn.signal_connect('clicked') do
+      next unless WifiBackend.wifi_enabled?
+
+      @hidden_box.visible = !@hidden_box.visible?
+      @hidden_ssid_entry.grab_focus if @hidden_box.visible?
+    end
+    header.pack_end(hidden_btn)
+
     # Main Layout Container
     main_box = Gtk::Box.new(:vertical, 10)
     main_box.margin_top = 12
@@ -208,6 +241,9 @@ class WifiPopupApp < Gtk::Application
     @status_label.add_css_class('status-banner')
     @status_label.halign = :start
     main_box.append(@status_label)
+
+    # Collapsible Hidden Network Form
+    main_box.append(build_hidden_network_panel)
 
     # Scrollable Network List
     scrolled = Gtk::ScrolledWindow.new
@@ -222,6 +258,51 @@ class WifiPopupApp < Gtk::Application
 
     refresh_list
     @window.present
+  end
+
+  def build_hidden_network_panel
+    @hidden_box = Gtk::Box.new(:vertical, 8)
+    @hidden_box.add_css_class('hidden-panel')
+    @hidden_box.visible = false
+
+    heading = Gtk::Label.new('Join Hidden Network')
+    heading.halign = :start
+    heading.add_css_class('ssid-title')
+    @hidden_box.append(heading)
+
+    @hidden_ssid_entry = Gtk::Entry.new
+    @hidden_ssid_entry.placeholder_text = 'Network name (SSID)...'
+    @hidden_box.append(@hidden_ssid_entry)
+
+    pw_row = Gtk::Box.new(:horizontal, 6)
+    @hidden_pw_entry = Gtk::PasswordEntry.new
+    @hidden_pw_entry.placeholder_text = 'Password (leave blank if open)...'
+    @hidden_pw_entry.show_peek_icon = true
+    @hidden_pw_entry.hexpand = true
+
+    join_btn = Gtk::Button.new(label: 'Join')
+    join_btn.add_css_class('suggested-action')
+
+    submit_hidden = proc do
+      ssid = @hidden_ssid_entry.text.strip
+      pw = @hidden_pw_entry.text
+      next if ssid.empty?
+
+      @hidden_box.visible = false
+      @hidden_ssid_entry.text = ''
+      @hidden_pw_entry.text = ''
+      connect_hidden_async(ssid, password: pw)
+    end
+
+    @hidden_ssid_entry.signal_connect('activate') { @hidden_pw_entry.grab_focus }
+    @hidden_pw_entry.signal_connect('activate', &submit_hidden)
+    join_btn.signal_connect('clicked', &submit_hidden)
+
+    pw_row.append(@hidden_pw_entry)
+    pw_row.append(join_btn)
+    @hidden_box.append(pw_row)
+
+    @hidden_box
   end
 
   def refresh_list
@@ -339,14 +420,33 @@ class WifiPopupApp < Gtk::Application
   end
 
   def connect_async(net, password: nil)
+    @connecting = true
     @status_label.text = "Connecting to #{net[:ssid]}..."
     Thread.new do
       _out, err, ok = WifiBackend.connect(net, password: password)
       GLib::Idle.add do
+        @connecting = false
         if ok
           refresh_list
         else
           @status_label.text = "Failed: #{err.lines.first&.strip || 'Authentication error'}"
+        end
+        false
+      end
+    end
+  end
+
+  def connect_hidden_async(ssid, password: nil)
+    @connecting = true
+    @status_label.text = "Connecting to hidden network #{ssid}..."
+    Thread.new do
+      _out, err, ok = WifiBackend.connect_hidden(ssid, password: password)
+      GLib::Idle.add do
+        @connecting = false
+        if ok
+          refresh_list
+        else
+          @status_label.text = "Failed: #{err.lines.first&.strip || 'Could not join hidden network'}"
         end
         false
       end
@@ -374,6 +474,12 @@ class WifiPopupApp < Gtk::Application
         font-weight: bold;
         color: #5d8bbb;
         padding: 4px 6px;
+      }
+      .hidden-panel {
+        background-color: #1f2630;
+        border: 1px solid #5d8bbb;
+        border-radius: 8px;
+        padding: 10px 12px;
       }
       .network-list {
         background-color: transparent;
