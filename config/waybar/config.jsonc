@@ -20,6 +20,7 @@
         "clock"
     ],
     "modules-right": [
+        "custom/updates",
         "tray",
         "custom/vpn",
         "custom/weather",
@@ -302,6 +303,12 @@
         "format" : "⏻ ",
         "tooltip": false,
         "on-click": "~/.config/mango/scripts/control-center.sh"
+    },
+    "custom/updates": {
+    "exec": "$HOME/.config/mango/waybar/scripts/check-updates.sh",
+    "interval": 3600,
+    "format": " {}",
+    "hide-empty-text": true
     },
     "custom/notification": {
             "tooltip": false,
