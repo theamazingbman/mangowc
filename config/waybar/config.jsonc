@@ -312,7 +312,7 @@
     "hide-empty-text": true,
     "tooltip": true,
     "tooltip-format": "Click to Update"
-    "on-click": "foot -e bash -c 'sudo dnf upgrade; pkill -RTMIN+8 waybar; read -n 1 -s -r -p \"Press any key to close...\"'"
+    "on-click": "foot -e bash -c 'sudo dnf upgrade; pkill -RTMIN+8 waybar; read -n 1 -s -r -p \"Press any key to close...\"'",
     },
     "custom/notification": {
             "tooltip": false,
