@@ -1,21 +1,21 @@
-#!/bin/bash
-# Check for available system updates (Fedora / RHEL)
-# This script counts packages that have updates available
+#!/usr/bin/env bash
+set -u
 
-# Check if running Fedora/RHEL with dnf
-if ! command -v dnf &> /dev/null; then
+if ! command -v dnf >/dev/null 2>&1; then
     echo "N/A"
     exit 0
 fi
 
-# Get list of upgradable packages via dnf check-update
-# -q hides extra text/banners
-# awk checks column lengths to filter out extra empty strings or system headers
-updates=$(dnf check-update -q | awk '{print $1}' | grep -c '\.')
+output=$(dnf check-update -q 2>/dev/null)
+rc=$?
 
-# Display update count, or hide if zero
+# 0 = no updates, 100 = updates available, anything else = error
+if [ "$rc" -ne 0 ] && [ "$rc" -ne 100 ]; then
+    exit 0
+fi
+
+updates=$(printf '%s\n' "$output" | awk 'NF >= 3 && $1 ~ /\./ { count++ } END { print count + 0 }')
+
 if [ "$updates" -gt 0 ]; then
-    echo "$updates"
-else
-    echo ""  # Empty = icon hidden in waybar/fuzzel/script output
+    printf '%s\n' "$updates"
 fi
