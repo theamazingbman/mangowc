@@ -222,7 +222,7 @@
         "format-disconnected": "\udb81\uddaa ",
         "tooltip-format-disconnected": "Disconnected",
         "interval": 2,
-        "on-click-right": "~/.config/mango/scripts/wifi-menu"
+        "on-click": "~/.config/mango/scripts/wifi-menu.py"
     },
     "bluetooth": {
         "format": "",
