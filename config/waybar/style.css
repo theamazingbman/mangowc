@@ -123,6 +123,7 @@ window#waybar.empty #window {
 #idle_inhibitor,
 #scratchpad,
 #power-profiles-daemon,
+#custom-updates,
 #bluetooth,
 #mpd {
     padding: 2px 6px;
