@@ -268,7 +268,7 @@
     },
     "custom/appmenu": {
         "format": "  ",
-        "on-click": "fuzzel --config ~/.config/mango/fuzzel/fuzzel.ini",
+        "on-click": "$HOME/.config/mango/scripts/app-menu.py",
         "tooltip": true,
         "tooltip-format": "Open App Menu"
     },
